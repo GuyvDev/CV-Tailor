@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from app.data_loader import PersonalizationSettings, empty_personalization
 from app.resume_schema import ProjectEntry, ResumeDraft, SkillBucket
@@ -85,6 +86,7 @@ def render_contact_header(resume: ResumeDraft, personalization: PersonalizationS
     if personalization.contact_header_typst.strip():
         values = {
             "{{NAME}}": escape_typst(contact.name or "Candidate Name"),
+            "{{PHONE}}": escape_typst(contact.phone),
             "{{LOCATION}}": escape_typst(contact.location or ""),
             "{{EMAIL}}": escape_typst(contact.email or ""),
             "{{LINKEDIN}}": escape_typst(linkedin_label),
@@ -99,7 +101,8 @@ def render_contact_header(resume: ResumeDraft, personalization: PersonalizationS
 
     location = escape_typst(contact.location) if contact.location else ""
     email = escape_typst(contact.email) if contact.email else ""
-    details = " | ".join(part for part in (location, email) if part)
+    phone = escape_typst(contact.phone) if contact.phone else ""
+    details = " | ".join(part for part in (location, email, phone) if part)
     lines = [
         '#align(center)[',
         f'  #text(fill: theme-blue, weight: "bold", size: 14pt)[{escape_typst(contact.name or "Candidate Name")}]',
@@ -163,9 +166,9 @@ def _first_year(dates: str) -> str:
     return m.group() if m else dates
 
 
-def render_project(project: ProjectEntry, personalization: PersonalizationSettings) -> str:
+def render_project(project: ProjectEntry, personalization: PersonalizationSettings, *, exact: bool = False) -> str:
     stack_str = " / ".join(project.stack[:2]) if project.stack else ""
-    year = _first_year(project.dates) if project.dates else ""
+    year = project.dates if exact else _first_year(project.dates) if project.dates else ""
 
     parts = [project.title]
     if stack_str:
@@ -218,7 +221,42 @@ def apply_layout_density(source: str, personalization: PersonalizationSettings) 
     return source
 
 
-def render_resume(template: str | None, resume: ResumeDraft, personalization: PersonalizationSettings | None = None) -> str:
+def draft_faithful_template(template: str) -> str:
+    """Keep original page/typography functions, render content from draft alone.
+
+    This adapter deliberately recognizes the existing original template family;
+    it never substitutes the managed/default template for an unknown layout.
+    """
+    marker = "#show: resume-page"
+    if (template.count(marker) != 1 or template.count("{{PROFILE_SECTION}}") != 1
+            or template.count("{{BODY_CONTENT}}") != 1):
+        raise ValueError("Original template does not support draft-faithful content rendering")
+    preamble, body = template.split(marker, 1)
+    if not preamble.strip() or body.index("{{PROFILE_SECTION}}") > body.index("{{BODY_CONTENT}}"):
+        raise ValueError("Original template content anchors are invalid")
+    return preamble + marker + "\n\n{{CONTACT_HEADER}}\n\n{{PROFILE_SECTION}}\n\n{{BODY_CONTENT}}\n"
+
+
+def render_resume(template: str | None, resume: ResumeDraft, personalization: PersonalizationSettings | None = None, *, exact: bool = False, draft_faithful: bool = False) -> str:
+    if not exact and personalization and personalization.draft_faithful_rendering:
+        draft_faithful = True
+    if exact and draft_faithful:
+        raise ValueError("Choose one rendering policy")
+    if draft_faithful:
+        if template is None:
+            raise ValueError("Original template required for draft-faithful rendering")
+        template = draft_faithful_template(template)
+        # A local rendering copy only: profile files, personalization and the
+        # original generated/scored draft are never rewritten.
+        personalization = replace(personalization or empty_personalization(),
+                                  fixed_education_typst="", contact_header_typst="")
+    if exact:
+        # Approved external drafts have already passed factual review. Custom
+        # templates/headers and fixed education can add unreviewed personal
+        # claims, so use the managed layout and draft fields alone in this mode.
+        density = personalization.layout_density if personalization else 'compact'
+        template = default_resume_template()
+        personalization = PersonalizationSettings(layout_density=density)
     template = default_resume_template() if template is None else template
     personalization = personalization or empty_personalization()
     managed_spacing = "{{LAYOUT_DENSITY}}" in template
@@ -244,6 +282,9 @@ def render_resume(template: str | None, resume: ResumeDraft, personalization: Pe
             if part
         )
         edu_lines = [render_inline_markup(edu_header)] if edu_header else []
+        if resume.education.secondary_line.strip():
+            edu_lines.append("#v(5pt)\n" + render_inline_markup(resume.education.secondary_line.strip()))
+    edu_lines.extend(f"#bullet[{render_inline_markup(b)}]" for b in resume.education.fixed_bullets if b.strip())
     for b in resume.education.bullets:
         cleaned = strip_generated_semester_averages(b, personalization)
         if cleaned:
@@ -251,7 +292,7 @@ def render_resume(template: str | None, resume: ResumeDraft, personalization: Pe
     education_section = '#section("Education")\n' + "\n".join(edu_lines) if any(line.strip() for line in edu_lines) else ""
 
     # ── projects ──────────────────────────────────────────────────────────────
-    rendered_projects = [render_project(p, personalization) for p in resume.projects]
+    rendered_projects = [render_project(p, personalization, exact=exact or draft_faithful) for p in resume.projects]
     rendered_projects = [project for project in rendered_projects if "\n#bullet[" in project]
     if managed_spacing and rendered_projects:
         # The section supplies the first project's top gap. Subsequent project
@@ -265,12 +306,23 @@ def render_resume(template: str | None, resume: ResumeDraft, personalization: Pe
     skills_content = render_skills(resume.skills, personalization)
     skills_section = f'#section("Skills")\n{skills_content}' if skills_content else ""
 
+    # Owner format: "#strong[dates] | description" (title only when there are no dates).
+    background_lines = [
+        '#bullet[' + (f'#strong[{escape_typst(entry.dates)}] | ' + render_inline_markup(entry.description)
+                      if entry.dates else render_inline_markup(' | '.join(part for part in
+                          (entry.title, entry.description) if part))) + ']'
+        for entry in resume.background
+    ]
+    background_section = ('#section("Military Service & Volunteer Work")\n' +
+                          '\n'.join(background_lines)) if background_lines else ""
+
     # ── assemble remaining body sections ──────────────────────────────────────
     section_separator = "\n\n" if managed_spacing else "\n\n#v(1fr)\n\n"
     body_content = section_separator.join(section for section in [
         education_section,
         projects_section,
         skills_section,
+        background_section,
     ] if section)
 
     rendered = (

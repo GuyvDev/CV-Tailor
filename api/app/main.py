@@ -53,6 +53,7 @@ from app.models import (
     ProfileBundle,
     ProfileSummary,
     RuntimeConfigResponse,
+    RerenderRequest,
     SaveAppSettingsRequest,
     SaveProfileBundleRequest,
     ScoreResumeRequest,
@@ -66,6 +67,11 @@ from app.renderer import render_resume
 from app.resume_schema import ResumeDraft
 from app.resume_layout import default_resume_template
 from app.output_naming import infer_output_company, short_output_company
+from app.services.cv_quality import apply_extra_findings, ats_text_check
+from app.services.golden import golden_draft, select_golden, tailor_instructions
+from app.services import ledger
+from app.services.patcher import apply_fixes
+from app.services.openai_service import enforce_active_profile_scope
 from app.services.compiler_client import CompilerClient
 from app.services.job_store import JobStore
 from app.services.openai_service import ResumeGenerator
@@ -247,8 +253,8 @@ def _app_settings_response() -> AppSettingsResponse:
     data = _read_app_settings_secret()
     return AppSettingsResponse(
         llm_provider=str(data.get("llm_provider") or "auto"),
-        model_name=str(data.get("model_name") or "gpt-5-mini"),
-        reasoning_effort=str(data.get("reasoning_effort") or "low"),
+        model_name=str(data.get("model_name") or "gpt-6-luna"),
+        reasoning_effort=str(data.get("reasoning_effort") or "medium"),
         abacus_base_url=str(data.get("abacus_base_url") or "https://routellm.abacus.ai/v1"),
         output_basename=str(data.get("output_basename") or "tailored-resume"),
         append_company_to_output_name=bool(data.get("append_company_to_output_name", False)),
@@ -265,8 +271,8 @@ def _write_app_settings(payload: SaveAppSettingsRequest) -> AppSettingsResponse:
     current = _read_app_settings_secret()
     next_data = {
         "llm_provider": payload.llm_provider.strip().lower() or "auto",
-        "model_name": payload.model_name.strip() or "gpt-5-mini",
-        "reasoning_effort": payload.reasoning_effort.strip() or "low",
+        "model_name": payload.model_name.strip() or "gpt-6-luna",
+        "reasoning_effort": payload.reasoning_effort.strip() or "medium",
         "abacus_base_url": payload.abacus_base_url.strip().rstrip("/") or "https://routellm.abacus.ai/v1",
         "output_basename": payload.output_basename.strip() or "tailored-resume",
         "append_company_to_output_name": payload.append_company_to_output_name,
@@ -294,8 +300,8 @@ def _resume_generator(provider_override: str | None = None) -> ResumeGenerator:
         api_key=str(data.get("openai_api_key") or "") or None,
         abacus_api_key=str(data.get("abacus_api_key") or "") or None,
         abacus_base_url=str(data.get("abacus_base_url") or "https://routellm.abacus.ai/v1"),
-        model_name=str(data.get("model_name") or "gpt-5-mini"),
-        reasoning_effort=str(data.get("reasoning_effort") or "low"),
+        model_name=str(data.get("model_name") or "gpt-6-luna"),
+        reasoning_effort=str(data.get("reasoning_effort") or "medium"),
         enable_demo_mode=bool(data.get("enable_demo_mode", True)),
         codex_runner=codex_runner,
         usage_store=provider_usage_store,
@@ -637,7 +643,7 @@ def _draft_profile_with_ai(source_text: str) -> AiProfileDraftResponse:
         if not candidates:
             raise HTTPException(status_code=409, detail="Neither Codex nor Abacus is available.")
         provider = candidates[0]
-    model = str(data.get("model_name") or "gpt-5-mini")
+    model = str(data.get("model_name") or "gpt-6-luna")
     system_prompt, user_prompt = _build_ai_profile_prompt(source_text)
     schema = _profile_draft_schema()
 
@@ -658,6 +664,7 @@ def _draft_profile_with_ai(source_text: str) -> AiProfileDraftResponse:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={
                 "model": model,
+                "reasoning_effort": str(data.get("reasoning_effort") or "medium"),
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -739,6 +746,7 @@ def _profile_bundle() -> ProfileBundle:
         research_guidelines=_read_profile_file("research_guidelines.md"),
         personalization=_read_personalization(),
         template_exists=(_profile_dir() / "templates" / "base_resume.typ").exists(),
+        background_json=_read_profile_file("background.json", "[]"),
     )
 
 APPROVED_EDIT_ONE_PAGE_INSTRUCTIONS = (
@@ -963,11 +971,47 @@ async def stateless_generate(payload: StatelessGenerateRequest) -> StatelessGene
     return await asyncio.to_thread(_run_stateless_generation, payload)
 
 
+@app.get("/api/job-source")
+async def job_source(url: str, purpose: str = 'vacancy') -> dict:
+    from app.job_sources import read_job_source, read_application_form, SourceReadGap
+    import socket
+    try:
+        if purpose not in ('vacancy','form'):
+            raise ValueError('Unknown source purpose')
+        return await (read_application_form(url) if purpose == 'form' else read_job_source(url))
+    except SourceReadGap as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=422,content={'detail':str(exc),'observation':exc.observation})
+    except ValueError as exc:
+        raise HTTPException(status_code=422,detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        code=422 if exc.response.status_code in (400,401,403,404,410,451) else 504
+        raise HTTPException(status_code=code,detail="Source site returned HTTP "+str(exc.response.status_code)) from exc
+    except (httpx.HTTPError, TimeoutError, socket.gaierror) as exc:
+        raise HTTPException(status_code=504,detail="Source site temporarily unavailable") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422,detail="Source parser failed") from exc
+
+
+@app.get("/api/job-source-telegram")
+async def telegram_job_source(url: str) -> dict:
+    # Telegram can accept a shorter description from a validated public source.
+    from app.job_sources import read_job_source
+    try:
+        return await read_job_source(url,restricted=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=422,detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502,detail="Job source temporarily unavailable") from exc
+
+
 @app.post("/api/generate", response_model=GenerateResponse, status_code=202)
 async def generate_resume(
     payload: GenerateRequest,
     background_tasks: BackgroundTasks,
 ) -> GenerateResponse:
+    if payload.deterministic_only and payload.approved_draft is None:
+        raise HTTPException(status_code=400, detail="Deterministic rendering requires an approved draft.")
     job_id = uuid4().hex[:12]
     job_store.create_job(
         job_id,
@@ -977,6 +1021,8 @@ async def generate_resume(
             "label": payload.label,
             "source_url": payload.source_url,
             "job_description": payload.job_description,
+            "source_job_id": payload.source_job_id,
+            "edit_instructions": payload.edit_instructions,
             "requested_provider": payload.provider
             or str(_read_app_settings_secret().get("llm_provider") or "auto"),
         },
@@ -984,6 +1030,20 @@ async def generate_resume(
     _job_control(job_id)
     background_tasks.add_task(run_generation_job, job_id, payload)
     return GenerateResponse(job_id=job_id, status="queued")
+
+
+@app.post("/api/rerender", response_model=GenerateResponse, status_code=202)
+async def rerender_resume(payload: RerenderRequest, background_tasks: BackgroundTasks) -> GenerateResponse:
+    from app.services.rerender import prepare_rerender, run_rerender
+    try:
+        # Capture the original template/profile before scheduling, and verify
+        # exact source hashes before creating a distinct render-only job.
+        profile = await asyncio.to_thread(load_profile_data, _profile_dir())
+        identifier = prepare_rerender(job_store, profile, payload)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(status_code=409, detail="Original source or supported template changed; no render admitted.") from None
+    background_tasks.add_task(run_rerender, job_store, compiler_client, profile, payload, identifier)
+    return GenerateResponse(job_id=identifier, status="queued")
 
 
 @app.post("/api/edit-preview", response_model=EditPreviewResponse)
@@ -1519,11 +1579,16 @@ def _score_report_text(report: ResumeScoreReport) -> str:
 async def run_generation_job(job_id: str, payload: GenerateRequest) -> None:
     control = _job_control(job_id)
     control.task = asyncio.current_task()
-    candidates = await asyncio.to_thread(
+    candidates = [] if payload.deterministic_only else await asyncio.to_thread(
         _provider_candidates, payload.provider, payload.source_job_id
     )
     quota_failures: list[str] = []
     try:
+        if payload.deterministic_only:
+            if payload.approved_draft is None:
+                raise ValueError("Deterministic rendering requires an approved draft.")
+            await _run_generation_job_once(job_id, payload, _resume_generator("codex"), control)
+            return
         if not candidates:
             raise RuntimeError(
                 "No live provider is available. Log Codex in inside the API container "
@@ -1725,13 +1790,17 @@ async def _run_generation_job_once(
                 "archive_name": archive_name,
                 "score_report_json_url": f"/files/{job_id}/score_report.json" if report else None,
                 "score_report_txt_url": f"/files/{job_id}/score_report.txt" if report else None,
+                "score_deductions": [
+                    f"-{d.points} {d.rule}: {d.quote[:70]}" for d in (report.deductions if report else []) if d.points
+                ][:5],
+                "score_owner_notes": sum(1 for d in (report.deductions if report else []) if not d.points),
             },
         )
 
     async def compile_exact_draft(draft: ResumeDraft, *, stage: str) -> bool:
         nonlocal metadata, last_typst_source, last_pdf_bytes, last_page_count, compile_error, compile_logs
         check_cancel()
-        last_typst_source = render_resume(profile.template, draft, profile.personalization)
+        last_typst_source = render_resume(profile.template, draft, profile.personalization, exact=payload.deterministic_only)
         metadata = job_store.record_status(
             metadata,
             stage=stage,
@@ -1784,7 +1853,7 @@ async def _run_generation_job_once(
             approved_draft = payload.approved_draft
             auto_compress_attempted = False
             success = await compile_exact_draft(approved_draft, stage="compiling_approved_draft")
-            if not success and not compile_error and (last_page_count or 0) > 1:
+            if not payload.deterministic_only and not success and not compile_error and (last_page_count or 0) > 1:
                 auto_compress_attempted = True
                 compile_logs.append("Approved edit overflowed one page; attempting automatic compression retry.")
                 metadata = job_store.record_status(
@@ -1854,6 +1923,22 @@ async def _run_generation_job_once(
                 keywords=approved_draft.keywords,
             )
             return
+
+        golden_family_name: str | None = None
+        ledger_file = ledger.ledger_path(settings.profile_dir.parent)
+        if draft is None and not payload.edit_instructions and not payload.source_job_id:
+            family = select_golden(payload.job_description, profile.golden)
+            if family is not None:
+                golden_family_name = family.get("family")
+                draft = golden_draft(family)
+                lessons = ledger.avoid_block(ledger_file, golden_family_name)
+                instructions = tailor_instructions(family) + (
+                    "\nLessons from earlier scored CVs (avoid these lines or apply the preferred fix):\n" + lessons
+                    if lessons else "")
+                payload = payload.model_copy(update={"edit_instructions": instructions})
+                metadata = job_store.record_status(metadata, extra={
+                    **metadata.extra, "golden_family": family.get("family"),
+                    "golden_owner_approved": bool(family.get("owner_approved"))})
 
         max_generator_attempts = max(1, settings.max_generator_retries)
         max_scorer_attempts = max(1, settings.max_scorer_retries)
@@ -1928,6 +2013,13 @@ async def _run_generation_job_once(
                     attempt,
                     compile_feedback,
                 )
+                if last_pdf_bytes:
+                    ats_findings = await asyncio.to_thread(ats_text_check, last_pdf_bytes, draft)
+                    job_store.write_text_artifact(job_id, "ats_report.json", json.dumps(
+                        [f.__dict__ for f in ats_findings], indent=2, ensure_ascii=False))
+                    scorer_feedback = apply_extra_findings(scorer_feedback, ats_findings)
+                ledger.record(ledger_file, golden_family_name, scorer_feedback.deductions,
+                              quality=scorer_feedback.quality_score)
                 last_score_report = scorer_feedback
                 persist_score_report(scorer_feedback)
                 compile_logs.append(
@@ -1949,6 +2041,49 @@ async def _run_generation_job_once(
                 if scorer_feedback is None or scorer_feedback.decision == "approve":
                     finalize_success(draft, scorer_feedback)
                     return
+
+            # Precise repair: apply the scorer's own fixes in code, then re-score once (no rewrite call).
+            if (attempt == 1 and scorer_feedback is not None and compile_result.success
+                    and compile_result.page_count == 1):
+                patch = apply_fixes(draft, scorer_feedback.deductions, profile)
+                compile_logs.append(f"patch {attempt}: applied={len(patch.applied)}, skipped={len(patch.skipped)}")
+                if patch.applied:
+                    check_cancel()
+                    patched_draft = enforce_active_profile_scope(profile, patch.draft)
+                    metadata = job_store.record_status(metadata, stage=f"patch_attempt_{attempt}",
+                                                       compile_logs=compile_logs)
+                    patched_source, patched_compile = await compiler_client.compile_resume(
+                        render_resume(profile.template, patched_draft, profile.personalization))
+                    check_cancel()
+                    if patched_compile.success and patched_compile.page_count == 1 and patched_compile.pdf_base64:
+                        last_typst_source = patched_source
+                        last_pdf_bytes = base64.b64decode(patched_compile.pdf_base64)
+                        last_page_count = 1
+                        metadata = job_store.record_status(metadata, stage=f"scr_patch_{attempt}")
+                        patched_report = await asyncio.to_thread(
+                            generator.score_resume, profile, payload, patched_draft, attempt, attempt + 1,
+                            "success=True, page_count=1, log=n/a")
+                        patched_report = apply_extra_findings(
+                            patched_report, await asyncio.to_thread(ats_text_check, last_pdf_bytes, patched_draft))
+                        ledger.record(ledger_file, golden_family_name, patched_report.deductions,
+                                      quality=patched_report.quality_score)
+                        compile_logs.append(
+                            f"scr patch: quality={patched_report.quality_score}, "
+                            f"match={patched_report.match_score}, decision={patched_report.decision}")
+                        draft, scorer_feedback = patched_draft, patched_report
+                        last_score_report = patched_report
+                        persist_score_report(patched_report)
+                        metadata = job_store.record_status(
+                            metadata, review_summary=patched_report.summary,
+                            quality_score=patched_report.quality_score, match_score=patched_report.match_score,
+                            score_band=patched_report.score_band, recommendations=patched_report.recommendations,
+                            compile_logs=compile_logs)
+                        remember_best_candidate(draft, scorer_feedback)
+                        if scorer_feedback.decision == "approve":
+                            finalize_success(draft, scorer_feedback)
+                            return
+                    else:
+                        compile_logs.append("patch rejected: compile failed or exceeded one page")
 
         if best_candidate is not None:
             final_draft = best_candidate["draft"]

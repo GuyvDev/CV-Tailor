@@ -214,8 +214,8 @@ const roleOptions = [
 
 const emptyAppSettings: AppSettings = {
   llm_provider: "auto",
-  model_name: "gpt-5-mini",
-  reasoning_effort: "low",
+  model_name: "gpt-6-luna",
+  reasoning_effort: "medium",
   abacus_base_url: "https://routellm.abacus.ai/v1",
   output_basename: "tailored-resume",
   append_company_to_output_name: false,
@@ -1170,7 +1170,7 @@ export function App() {
               </label>
               <label className="field">
                 <span>Model</span>
-                <input value={appSettings.model_name} onChange={(event) => setAppSettings({ ...appSettings, model_name: event.target.value })} placeholder="gpt-5-mini" />
+                <input value={appSettings.model_name} onChange={(event) => setAppSettings({ ...appSettings, model_name: event.target.value })} placeholder="gpt-6-luna" />
               </label>
               <div className="field">
                 <span>Codex account</span>

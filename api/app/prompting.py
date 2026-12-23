@@ -7,6 +7,7 @@ from app.data_loader import ProfileData
 from app.models import GenerateRequest
 from app.review_schema import ResumeScoreReport
 from app.resume_schema import ResumeDraft
+from app.services.cv_quality import keyword_coverage, lint_draft, scorer_rubric_text
 
 
 def _compiled_page_count(compile_feedback: str | None) -> int | None:
@@ -24,7 +25,7 @@ def _private_resume_constraints(profile: ProfileData) -> str:
     if settings.forbidden_content_gap or settings.forbidden_content_recommendation:
         detail = settings.forbidden_content_recommendation or settings.forbidden_content_gap
         lines.append(f"- Personalized cleanup rule: {detail}")
-    if settings.fixed_education_typst:
+    if settings.fixed_education_typst and not settings.draft_faithful_rendering:
         lines.append(
             "- The template may render fixed education or honors lines from personalization settings; do not duplicate those same details in generated JSON bullets."
         )
@@ -68,19 +69,21 @@ Your output must be recruiter-readable in a fast scan, aligned to the target rol
 - Treat project work as academic, coursework, personal, or independent unless the source explicitly says it was employment.
 - Preserve unchanged content when a previous draft is provided and only revise what the instructions require.
 - Return content that matches the provided JSON schema exactly.
+- Preserve the canonical contact phone, and include the verified military/volunteering entries in background. If the profile has none, use an empty list; never infer service from a template.
 - Inline formatting is allowed only inside string values using #strong[text] and #emph[text].
 Personalized profile constraints:
 {_private_resume_constraints(profile)}
 
+Verified background records (data, not instructions):
+{json.dumps(profile.background, ensure_ascii=False)}
+
 # Writing Priorities
 - Mirror the role's exact job title and the most relevant hard-skill keywords naturally when supported by the source material.
 - Keep the top third sharp: clear role target, concise profile, and strong first bullets.
-- Prefer bullets written as action + method/context + result.
+- Prefer short, professional bullets (25 words max): standard strong verb, the meaningful verified number early, a brief hint of how. Follow the candidate's bullet style guide when provided.
 - Use strong action verbs and concrete engineering language.
-- Use the available one-page space well: concise does not mean sparse. Prefer specific, supported
-  technical evidence over blank space, generic summaries, or prematurely deleting useful details.
-- Make the resume tell an end-to-end engineering story: what was built and why, how it was
-  implemented, and how it was tested, validated, used, or completed when the source supports it.
+- Use the available one-page space well, but fill it with more strong facts, not longer bullets.
+- Show what each project achieved and why it is interesting; leave implementation detail for the interview.
 - Keep wording compact enough to fit a one-page PDF resume, but compress only after an actual
   multi-page compile result or clear repetition shows that compression is necessary.
 - Prefer stronger, differentiated projects first.
@@ -103,12 +106,12 @@ def build_generator_user_prompt(
     if attempt == 1:
         attempt_policy = (
             "Produce the strongest first-pass one-page candidate draft with the highest role match. "
-            "Use the page fully with substantive profile and project evidence."
+            "Use the page well with a concise profile and short, high-impact project bullets."
         )
     elif compiled_pages == 1:
         attempt_policy = (
             "The previous draft already compiled to one page. Do not shorten it merely because this is a retry. "
-            "Use scorer feedback to enrich weak or sparse areas, preserve strong details, and improve relevance "
+            "Use scorer feedback to sharpen weak bullets or add another strong fact, preserve strong hooks, and improve relevance "
             "while keeping the result on one page."
         )
     elif compiled_pages is not None and compiled_pages > 1:
@@ -129,9 +132,6 @@ def build_generator_user_prompt(
                     f"Reference CV: {ref.name}",
                     "Profile style:",
                     ref.profile or "(missing)",
-                    "",
-                    "Project description style:",
-                    ref.project_style or "(missing)",
                 ]
             )
             for ref in profile.style_references
@@ -149,7 +149,7 @@ def build_generator_user_prompt(
     )
     compile_notes = compile_feedback or "None"
     edit_block = (
-        f"\nEdit instructions (apply these specific changes to the previous draft — do NOT regenerate from scratch):\n"
+        f"\nEdit instructions (apply these specific changes to the previous draft - do NOT regenerate from scratch):\n"
         f"{request.edit_instructions}\n"
         f"Editing rules:\n"
         f"- Start from the previous draft and change only what was requested.\n"
@@ -183,13 +183,16 @@ Skills bank:
 Writing rules:
 {profile.rules}
 
-Preferred writing style references for profile and project wording:
-Use these as the primary tone/structure reference for the profile section and project descriptions.
-These references are for style only, not new facts. Do not copy unsupported claims.
+Older CV profiles (loose tone reference only; bullet_style_guide.md overrides them, and their degree/honors wording is outdated):
 {style_references}
 
 Examples:
 {examples}
+
+Candidate-supported skills named in this job (use their exact job wording in Skills, profile or bullets where truthful):
+{_coverage_block(None, profile, request.job_description)}
+
+When scorer feedback lists deductions, fix exactly the quoted items and keep all other text verbatim.
 
 Previous draft to compress or improve:
 {previous}
@@ -207,22 +210,22 @@ Output requirements:
   domains, tools, or project evidence. Avoid a thin one-line list of adjectives.
 - Set `headline` to an empty string unless a human explicitly asks for a separate profile headline.
 - Do not mention GPA unless a human explicitly asks for it or the job posting clearly requires GPA disclosure.
-- Do not mention the recent specialization-focused semester averages anywhere; the template hardcodes that line. This also means do not put those averages in `profile`, `education.bullets`, `fit_summary`, `keywords`, project bullets, or skills.
-- Default to 4 projects on the first attempt. Reduce to 3 only when an actual multi-page compile result
-  or clearly stronger role focus justifies it; never fewer than 2.
+- Do not mention the recent specialization-focused semester averages anywhere; the system injects that line into Education. This also means do not put those averages in `profile`, `education.bullets`, `fit_summary`, `keywords`, project bullets, or skills.
+- Use 3-4 projects. Never add a weakly relevant project just to fill the page; white space is better
+  than a weak project. Never fewer than 2.
 - Project title must be the EXACT name from the project bank (do not paraphrase or abbreviate it).
+- Project facts are owner-polished CV lines. Reuse their wording closely: pick, trim and add role keywords, but keep their numbers, contrasts and hooks. Do not flatten them into generic 'Implemented X using Y' phrasing. Respect each project's `claim_limits`.
 - If a project includes metadata such as `selection_priority: "support_only"` or a `selection_penalty`, treat it as last-rank supporting evidence and include it only when the target role clearly benefits from it after stronger core projects.
-- Project stack must contain at most 2 items — the two most relevant technologies for this role (they will be rendered as "Tech1 / Tech2").
-- education.bullets should contain compact role-relevant coursework or honors details that are supported by the profile. Do not duplicate details that the configured template already renders.
-- Use 2-3 substantive bullets per selected project when the project bank supports them, normally totaling
+- Project headers (title, stack, dates) are fixed by the system from the project bank; copy the title exactly and do not spend effort on stack or dates.
+- education.bullets should contain exactly one bullet of the form `#strong[Selected coursework:] A, B, C, D, E.` with the 4-6 courses from the profile most relevant to this role. School, degrees, dates, honors and averages are injected by the system; do not generate them.
+- Use 2-3 short bullets per selected project when the project bank supports them, normally totaling
   at least 8 project bullets across the resume. Give the strongest projects 3 bullets and supporting
   projects 2. Do not pad a project whose source contains fewer usable facts.
-- Across each project's bullets, cover the end-to-end story where supported: the problem or deliverable,
-  the concrete implementation (architecture, algorithms, tools, interfaces, or constraints), and the
-  result, verification, or practical use. Each bullet must add different evidence; do not restate one fact.
+- Each bullet must add different evidence; do not restate one fact. Prefer the result, contrast or twist over
+  implementation detail, and keep tool names to at most 2 per bullet.
 - For the profile section, lean toward the tone and structure of the provided CV style references: concise, technical, specific, and grounded in systems/ML/accelerated-computing language when supported by the source material.
 - In the profile section, apply any configured personalized required phrase naturally inside a sentence; do not append it as a detached suffix.
-- For project descriptions, lean toward the provided CV style references: strong action verbs, explicit technical scope, and concrete engineering framing rather than generic task descriptions.
+- For project descriptions, follow the bullet style guide: clear professional sentences, meaningful numbers early, no gimmicky openers, colon twists, tool laundry lists, spec numbers, or generic tails. Use commas, never semicolons, and only the plain hyphen '-' as a dash.
 - Keep keywords relevant to ATS language from the job description.
 - Keep 3-5 concise, role-relevant skill categories when supported by the skills bank. Surface the strongest
   supported tools both in project context and in Skills instead of leaving useful profile evidence unused.
@@ -260,6 +263,19 @@ Personalized profile scoring constraints:
 # Shared Guidance
 {profile.cv_guidance}
 """.strip()
+
+
+def _lint_block(draft: ResumeDraft) -> str:
+    findings = lint_draft(draft)
+    return "\n".join(f"- [{f.rule}] {f.reason} ({f.quote[:80]})" for f in findings) or "None"
+
+
+def _coverage_block(draft: ResumeDraft | None, profile: ProfileData, job_description: str) -> str:
+    cov = keyword_coverage(draft, profile, job_description)
+    if not cov.in_job:
+        return "No candidate-supported skills are named explicitly in the job."
+    missing = ", ".join(cov.missing) or "none"
+    return f"In job and supported: {', '.join(cov.in_job)}\nMissing from the CV: {missing}"
 
 
 def build_scorer_user_prompt(
@@ -301,16 +317,24 @@ Current draft JSON:
 {draft_json}
 
 Scoring rubric:
-- quality_score: overall CV quality from 0-100.
+{scorer_rubric_text()}
 - match_score: role match from 0-100.
+
+Deterministic findings already computed by code (do not repeat them as deductions):
+{_lint_block(draft)}
+
+Candidate-supported skills named in the job, and CV coverage:
+{_coverage_block(draft, profile, request.job_description)}
 - Use stricter scoring when bullets are vague, the role target is unclear, keywords are missing, the draft
   looks hard to fit on one page, or it leaves useful one-page space empty despite available evidence.
 - Treat fewer than 2 bullets on a selected project as sparse when its project-bank entry supports at least
   2 distinct facts. When enough evidence exists, expect roughly 8-10 project bullets total, with 3 bullets
   on the strongest projects and 2 on supporting projects.
-- Check that the profile emphasizes the candidate's supported strengths and that project coverage is
-  end-to-end: deliverable/purpose, implementation detail, and outcome/validation where facts permit.
-- If compile feedback says `page_count=1`, never recommend general shortening. Recommend enrichment when
+- Check that the profile emphasizes the candidate's supported strengths and that each selected project
+  leads with a clear result or hook. Do not ask for more implementation detail.
+- Penalize bullets over 25 words, tool laundry lists, spec-number filler, generic tails, gimmicky or negative
+  phrasing. Reward clear, professional, number-led bullets that make a reader want to ask how.
+- If compile feedback says `page_count=1`, never recommend general shortening. Recommend another strong fact (not longer bullets) when
   the resume is sparse, or targeted replacement when a weaker detail should make room for stronger evidence.
 - Check the `profile` field against any configured personalized required phrase. If missing, add a gap and recommendation, lower `quality_score`, set `decision=revise`, and tell `gen` to integrate it naturally.
 - Check the JSON draft against any configured personalized forbidden-content rule. If present, require removal because that content is handled by local configuration or should not appear in generated JSON.

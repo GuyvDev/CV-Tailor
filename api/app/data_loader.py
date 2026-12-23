@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.resume_layout import default_resume_template
@@ -17,6 +17,7 @@ class StyleReference:
 
 @dataclass(frozen=True)
 class PersonalizationSettings:
+    draft_faithful_rendering: bool = False
     required_profile_phrase: str = ""
     required_profile_recommendation: str = ""
     forbidden_content_regex: str = ""
@@ -31,6 +32,7 @@ class PersonalizationSettings:
     @classmethod
     def from_dict(cls, data: dict) -> "PersonalizationSettings":
         return cls(
+            draft_faithful_rendering=data.get("draft_faithful_rendering") is True,
             required_profile_phrase=str(data.get("required_profile_phrase", "")),
             required_profile_recommendation=str(data.get("required_profile_recommendation", "")),
             forbidden_content_regex=str(data.get("forbidden_content_regex", "")),
@@ -45,6 +47,7 @@ class PersonalizationSettings:
 
     def model_dump(self) -> dict[str, str]:
         return {
+            "draft_faithful_rendering": self.draft_faithful_rendering,
             "required_profile_phrase": self.required_profile_phrase,
             "required_profile_recommendation": self.required_profile_recommendation,
             "forbidden_content_regex": self.forbidden_content_regex,
@@ -69,6 +72,9 @@ class ProfileData:
     examples: dict[str, str]
     style_references: list[StyleReference]
     personalization: PersonalizationSettings
+    background: list[dict] = field(default_factory=list)
+    education: dict = field(default_factory=dict)
+    golden: list[dict] = field(default_factory=list)
 
 
 CONTACT_FIELD_RE = re.compile(r"^\*\s*(?P<key>[^:]+):\s*(?P<value>.+?)\s*$")
@@ -138,6 +144,7 @@ def _load_personalization(profile_dir: Path) -> PersonalizationSettings:
 
 def _load_cv_guidance(profile_dir: Path) -> str:
     guidance_parts = [
+        _read_if_exists(profile_dir / "bullet_style_guide.md"),
         _read_if_exists(profile_dir / "research_guidelines.md"),
         _read_if_exists(profile_dir / "notes" / "scanner_best_practices.md"),
     ]
@@ -174,6 +181,10 @@ def load_profile_data(profile_dir: Path) -> ProfileData:
         examples=examples,
         style_references=_load_style_references(profile_dir),
         personalization=_load_personalization(profile_dir),
+        background=json.loads(_read_if_exists(profile_dir / "background.json") or "[]"),
+        education=json.loads(_read_if_exists(profile_dir / "education.json") or "{}"),
+        golden=[json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted((profile_dir / "golden").glob("*.json"))],
     )
 
 
@@ -184,7 +195,7 @@ def extract_contact_fields(master_profile: str) -> dict[str, str]:
         if not match:
             continue
         key = match.group("key").strip().lower()
-        result[key] = match.group("value").strip()
+        result[{"tel": "phone", "telephone": "phone", "mobile": "phone"}.get(key, key)] = match.group("value").strip()
     return result
 
 

@@ -50,6 +50,9 @@ services:
     build:
       context: ./api
       target: stateful
+    security_opt:
+      - seccomp=./security/codex-seccomp.json
+      - apparmor=${CODEX_APPARMOR_PROFILE:-cv-docker-codex}
     environment:
       APP_ENV: production
       REQUIRE_API_AUTH: "false"
@@ -67,12 +70,12 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ABACUS_API_KEY: ${ABACUS_API_KEY:-}
       ABACUS_BASE_URL: ${ABACUS_BASE_URL:-https://routellm.abacus.ai/v1}
-      MODEL_NAME: ${MODEL_NAME:-gpt-5-mini}
-      OPENAI_REASONING_EFFORT: ${OPENAI_REASONING_EFFORT:-low}
+      MODEL_NAME: ${MODEL_NAME:-gpt-6-luna}
+      OPENAI_REASONING_EFFORT: ${OPENAI_REASONING_EFFORT:-medium}
       ENABLE_DEMO_MODE: ${ENABLE_DEMO_MODE:-false}
       CODEX_HOME: /app/.codex
-      CODEX_MODEL: ${CODEX_MODEL:-gpt-5.6-terra}
-      CODEX_REASONING_EFFORT: ${CODEX_REASONING_EFFORT:-low}
+      CODEX_MODEL: ${CODEX_MODEL:-gpt-6-luna}
+      CODEX_REASONING_EFFORT: ${CODEX_REASONING_EFFORT:-medium}
       CODEX_TIMEOUT_SECONDS: ${CODEX_TIMEOUT_SECONDS:-240}
       AUTO_PROVIDER_ORDER: ${AUTO_PROVIDER_ORDER:-codex,abacus}
     volumes:

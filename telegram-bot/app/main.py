@@ -256,206 +256,10 @@ async def read_uploaded_text(message: Message) -> tuple[str, str]:
 
 
 async def scrape_job_description(url: str) -> str:
-    async with httpx.AsyncClient(
-        headers=SCRAPE_HEADERS, follow_redirects=True, timeout=30
-    ) as client:
-        if _is_secrethunter_job_url(url):
-            return await _scrape_secrethunter_job(client, url)
-        resp = await client.get(url)
-        resp.raise_for_status()
-    final_url = str(resp.url)
-    if _is_comeet_url(final_url):
-        comeet_text = _extract_comeet_job_description(resp.text, final_url)
-        if _is_usable_job_description(comeet_text):
-            return comeet_text
-
-    soup = BeautifulSoup(resp.text, "lxml")
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
-        tag.decompose()
-    candidates = [
-        ".job-description", "#job-description", ".description__text",
-        "[data-testid='job-description']", ".jobsearch-jobDescriptionText",
-        ".job-details", ".job-content", ".posting-requirements",
-        ".jobs-description", "#jobDescriptionText", "article", "main",
-    ]
-    for selector in candidates:
-        node = soup.select_one(selector)
-        if node:
-            text = node.get_text(separator="\n", strip=True)
-            if len(text) > 300 and _is_usable_job_description(text):
-                return _clean(text)
-
-    # Some job boards, including certain Workday pages, keep the human-visible
-    # description client-side but still expose a full SEO/share description.
-    for selector in (
-        "meta[property='og:description']",
-        "meta[name='description']",
-        "meta[name='twitter:description']",
-    ):
-        node = soup.select_one(selector)
-        if node:
-            content = _clean(node.get("content", ""))
-            if len(content) > 80 and _is_usable_job_description(content):
-                return content
-
-    fallback = _clean(soup.get_text(separator="\n", strip=True))
-    if not _is_usable_job_description(fallback):
-        raise ValueError(
-            "Could not extract a usable job description from that page. "
-            "The scraped content looked like an error/template page, not a live posting. "
-            "Paste the description as `#cv ...` text or upload it as a `.txt` / `.md` file."
-        )
-    return fallback
-
-
-def _is_comeet_url(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    return host in COMEET_HOSTS
-
-
-def _is_secrethunter_job_url(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.hostname in SECRETHUNTER_HOSTS and bool(
-        re.fullmatch(r"/(?:jobz|jobs)/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?/?", parsed.path)
-    )
-
-
-def _secrethunter_jobposting(html_text: str) -> dict | None:
-    soup = BeautifulSoup(html_text, "lxml")
-    for node in soup.select('script[type="application/ld+json"]'):
-        try:
-            value = json.loads(node.string or node.get_text())
-        except (TypeError, json.JSONDecodeError):
-            continue
-        entries = value if isinstance(value, list) else [value]
-        for entry in entries:
-            if isinstance(entry, dict) and entry.get("@type") == "JobPosting":
-                return entry
-    return None
-
-
-async def _scrape_secrethunter_job(client: httpx.AsyncClient, url: str) -> str:
-    response = await client.get(url, headers=SECRETHUNTER_CRAWLER_HEADERS)
-    response.raise_for_status()
-    posting = _secrethunter_jobposting(response.text)
-    if posting is None:
-        soup = BeautifulSoup(response.text, "lxml")
-        canonical = soup.select_one('link[rel="canonical"]')
-        target = str(canonical.get("href") or "") if canonical else ""
-        if not _is_secrethunter_job_url(target) or "/jobs/" not in urlparse(target).path:
-            raise ValueError("SecretHunter did not provide the job posting for this link.")
-        response = await client.get(target, headers=SECRETHUNTER_CRAWLER_HEADERS)
+    async with httpx.AsyncClient(timeout=45) as client:
+        response=await client.get(f"{API_URL}/api/job-source-telegram",params={"url":url},headers=api_headers())
         response.raise_for_status()
-        posting = _secrethunter_jobposting(response.text)
-    if posting is None:
-        raise ValueError("SecretHunter did not provide the job posting for this link.")
-
-    organization = posting.get("hiringOrganization")
-    company = organization.get("name") if isinstance(organization, dict) else ""
-    title = posting.get("title")
-    description = posting.get("description")
-    description_text = _clean(BeautifulSoup(html.unescape(str(description or "")), "lxml").get_text("\n", strip=True))
-    if not company or not title or not _is_usable_job_description(description_text):
-        raise ValueError("SecretHunter returned an incomplete job posting.")
-    return _clean(f"Company: {company}\nJob title: {title}\n\n{description_text}")
-
-
-def _json_variable(html_text: str, variable_name: str) -> object | None:
-    match = re.search(rf"\b{re.escape(variable_name)}\s*=\s*", html_text)
-    if not match:
-        return None
-    raw = html_text[match.end():].lstrip()
-    try:
-        value, _end = json.JSONDecoder().raw_decode(raw)
-        return value
-    except json.JSONDecodeError:
-        logger.debug("Could not parse Comeet %s JSON data", variable_name)
-        return None
-
-
-def _html_fragment_text(value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        return ""
-    return BeautifulSoup(value, "lxml").get_text(separator="\n", strip=True)
-
-
-def _comeet_position_to_text(position: dict) -> str:
-    custom_fields = position.get("custom_fields")
-    if not isinstance(custom_fields, dict):
-        custom_fields = {}
-    details = custom_fields.get("details", [])
-    if isinstance(details, list):
-        details = sorted(
-            (item for item in details if isinstance(item, dict)),
-            key=lambda item: item.get("order") or 0,
-        )
-    else:
-        details = []
-
-    location = position.get("location") if isinstance(position.get("location"), dict) else {}
-    header_values = [
-        ("Job title", position.get("name")),
-        ("Company", position.get("company_name")),
-        ("Department", position.get("department")),
-        ("Location", location.get("displayName") or location.get("name")),
-        ("Employment type", position.get("employment_type")),
-        ("Experience level", position.get("experience_level")),
-        ("Workplace type", position.get("workplace_type")),
-    ]
-    lines = [
-        f"{label}: {str(value).strip()}"
-        for label, value in header_values
-        if value is not None and str(value).strip()
-    ]
-
-    for item in details:
-        name = str(item.get("name") or "Details").strip()
-        text = _html_fragment_text(item.get("value"))
-        if text:
-            lines.extend(["", name, text])
-
-    return _clean("\n".join(lines))
-
-
-def _comeet_target_uid(url: str) -> str | None:
-    parts = [part for part in urlparse(url).path.split("/") if part]
-    if len(parts) >= 5 and parts[0] == "jobs":
-        return parts[-1]
-    return None
-
-
-def _extract_comeet_job_description(html_text: str, url: str) -> str:
-    position_data = _json_variable(html_text, "POSITION_DATA")
-    if isinstance(position_data, dict):
-        text = _comeet_position_to_text(position_data)
-        if text:
-            return text
-
-    target_uid = _comeet_target_uid(url)
-    positions_data = _json_variable(html_text, "COMPANY_POSITIONS_DATA")
-    if target_uid and isinstance(positions_data, list):
-        for position in positions_data:
-            if not isinstance(position, dict):
-                continue
-            urls = [
-                str(position.get("url_comeet_hosted_page") or ""),
-                str(position.get("url_recruit_hosted_page") or ""),
-                str(position.get("url_active_page") or ""),
-            ]
-            if position.get("uid") == target_uid or any(target_uid in value for value in urls):
-                text = _comeet_position_to_text(position)
-                if text:
-                    return text
-
-    return ""
-
-
-def _is_usable_job_description(text: str) -> bool:
-    cleaned = _clean(text)
-    if len(cleaned) < 80:
-        return False
-    normalized = cleaned.lower()
-    return not any(marker in normalized for marker in INVALID_SCRAPE_MARKERS)
+        return response.json()["description"]
 
 
 def _clean(text: str) -> str:
@@ -634,8 +438,8 @@ async def set_company_filename_enabled(enabled: bool) -> dict:
     settings = await request_app_settings()
     payload = {
         "llm_provider": settings.get("llm_provider", "auto"),
-        "model_name": settings.get("model_name", "gpt-5-mini"),
-        "reasoning_effort": settings.get("reasoning_effort", "low"),
+        "model_name": settings.get("model_name", "gpt-6-luna"),
+        "reasoning_effort": settings.get("reasoning_effort", "medium"),
         "abacus_base_url": settings.get("abacus_base_url", "https://routellm.abacus.ai/v1"),
         "output_basename": settings.get("output_basename", "tailored-resume"),
         "append_company_to_output_name": enabled,
@@ -1110,6 +914,18 @@ def _score_findings_text(metadata: dict) -> str | None:
         score_bits.append(f"Band: {band}")
     if score_bits:
         lines.append(" | ".join(score_bits))
+    extra = metadata.get("extra") or {}
+    if extra.get("golden_family"):
+        approved = "" if extra.get("golden_owner_approved") else " (pending owner approval)"
+        lines.append(f"Base CV: {extra['golden_family']} golden{approved}")
+    deductions = [str(item) for item in (extra.get("score_deductions") or []) if str(item).strip()]
+    if deductions:
+        lines.append("Deductions:")
+        lines.extend(f"- {item}" for item in deductions[:3])
+    elif quality == 100:
+        lines.append("Deductions: none")
+    if extra.get("score_owner_notes"):
+        lines.append(f"Wording notes for owner review: {extra['score_owner_notes']} (scripts/learning_report.py)")
     if review_summary:
         lines.append(f"Findings: {review_summary}")
     if recommendations:

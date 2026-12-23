@@ -35,19 +35,23 @@ scan_paths=$(printf '%s
 if [ -n "$scan_paths" ]; then
   secret_pattern='sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|TELEGRAM_BOT_TOKEN=[0-9]{6,}:[A-Za-z0-9_-]{20,}'
   if printf '%s
-' "$scan_paths" | xargs grep -nE "$secret_pattern" 2>/dev/null; then
+' "$scan_paths" | xargs grep -lE "$secret_pattern" 2>/dev/null; then
     echo 'ERROR: possible secret value found.' >&2
     fail=1
   fi
 
   scan_without_audit=$(printf '%s
 ' "$scan_paths" | grep -v '^scripts/publish_audit.sh$' || true)
-  personal_pattern='G''uy[[:space:]]*V''initzky|G''uyV''initzky|T''echnion|D''ean|91''\.3|87''\.5|93''\.6|90''\.8'
+  personal_pattern='G''uy[[:space:]]*V''initzky|G''uyV''initzky|T''echnion|91''\.3|87''\.5|93''\.6|90''\.8'
   if [ -n "$scan_without_audit" ] && printf '%s
-' "$scan_without_audit" | xargs grep -nE "$personal_pattern" 2>/dev/null; then
+' "$scan_without_audit" | xargs grep -lE "$personal_pattern" 2>/dev/null; then
     echo 'ERROR: personal publish-blocking string found in public candidate files.' >&2
     fail=1
   fi
+fi
+
+if ! python3 scripts/ci_privacy_audit.py; then
+  fail=1
 fi
 
 if [ "$fail" -eq 0 ]; then

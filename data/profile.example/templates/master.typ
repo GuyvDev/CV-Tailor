@@ -15,7 +15,7 @@
   (leading: 0.45em, section: 8pt, project: 7pt, note: 2pt)
 }
 
-#set text(font: "DejaVu Sans", size: 10pt, fill: black)
+#set text(font: "DejaVu Sans", size: 10pt, fill: black, kerning: false) // kerning off: ATS parsers read "SignalTap", not "SignalT ap"
 #set par(leading: resume-space.leading, justify: true, spacing: resume-space.note)
 #set block(spacing: 0pt)
 

@@ -16,8 +16,14 @@ data/provider_usage.json
 data/profiles/
 data/now/
 temp/
+.tmp/
+.runtime-stateless-preview/
 outputs/*
 !outputs/.gitkeep
 frontend-ui*.png
 data.prod/
 outputs.prod/
+
+# Private: learning ledger quotes CV text; tests that read the real profile
+data/learning/
+api/tests/private/

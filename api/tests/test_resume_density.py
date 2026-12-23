@@ -112,7 +112,12 @@ class ResumeDensityTests(unittest.TestCase):
             "success=True, page_count=1, log=n/a",
         )
         self.assertEqual(report.decision, "revise")
-        self.assertLessEqual(report.quality_score, 76)
+        # Visible, quoted deductions replace the old hidden cap of 76.
+        rules = [d.rule for d in report.deductions]
+        self.assertIn("sparse_project", rules)
+        self.assertIn("few_skill_categories", rules)
+        self.assertEqual(report.quality_score, approved_report().quality_score - sum(d.points for d in report.deductions))
+        self.assertTrue(all(d.fix for d in report.deductions if d.rule == "sparse_project"))
         self.assertIn("structurally sparse", report.gaps[-1])
 
     def test_evidence_rich_one_page_draft_keeps_approval(self) -> None:

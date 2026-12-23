@@ -9,6 +9,13 @@ class ContactInfo(BaseModel):
     location: str = ""
     linkedin: str = ""
     github: str = ""
+    phone: str = ""
+
+
+class BackgroundEntry(BaseModel):
+    title: str
+    dates: str = ""
+    description: str
 
 
 class EducationEntry(BaseModel):
@@ -16,6 +23,10 @@ class EducationEntry(BaseModel):
     degree: str
     dates: str
     bullets: list[str] = Field(default_factory=list)
+    # Canonical second degree line injected from education.json, never generated.
+    secondary_line: str = ""
+    # Canonical owner-approved bullets, rendered verbatim before generated bullets.
+    fixed_bullets: list[str] = Field(default_factory=list)
 
 
 class ProjectEntry(BaseModel):
@@ -40,6 +51,7 @@ class ResumeDraft(BaseModel):
     fit_summary: str
     keywords: list[str] = Field(default_factory=list)
     job_title: str = ""
+    background: list[BackgroundEntry] = Field(default_factory=list)
 
 
 RESUME_SCHEMA = {
@@ -58,8 +70,9 @@ RESUME_SCHEMA = {
                     "location": {"type": "string"},
                     "linkedin": {"type": "string"},
                     "github": {"type": "string"},
+                    "phone": {"type": "string"},
                 },
-                "required": ["name", "email", "location", "linkedin", "github"],
+                "required": ["name", "email", "location", "linkedin", "github", "phone"],
             },
             "headline": {
                 "type": "string",
@@ -130,6 +143,16 @@ RESUME_SCHEMA = {
                 "type": "string",
                 "description": "Exact job title from the posting when available.",
             },
+            "background": {
+                "type": "array",
+                "description": "Verified military service and volunteering from the active candidate profile; never invent entries.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"title": {"type": "string"}, "dates": {"type": "string"}, "description": {"type": "string"}},
+                    "required": ["title", "dates", "description"],
+                },
+            },
         },
         "required": [
             "contact",
@@ -141,6 +164,7 @@ RESUME_SCHEMA = {
             "fit_summary",
             "keywords",
             "job_title",
+            "background",
         ],
     },
 }

@@ -96,11 +96,11 @@ def main() -> int:
         })
         settings = request("GET", "/api/app-settings")
         provider = settings.get("llm_provider") or "abacus"
-        model = settings.get("model_name") or "gpt-5-mini"
+        model = settings.get("model_name") or "gpt-6-luna"
         request("POST", "/api/app-settings", {
             "llm_provider": provider,
             "model_name": model,
-            "reasoning_effort": settings.get("reasoning_effort") or "low",
+            "reasoning_effort": settings.get("reasoning_effort") or "medium",
             "abacus_base_url": settings.get("abacus_base_url") or "https://routellm.abacus.ai/v1",
             "output_basename": f"e2e-{stamp}-resume",
             "enable_demo_mode": True,

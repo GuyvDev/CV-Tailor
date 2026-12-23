@@ -20,7 +20,9 @@ from app.prompting import (
     build_scorer_user_prompt,
 )
 from app.review_schema import SCORE_REPORT_SCHEMA, ResumeScoreReport
-from app.resume_schema import RESUME_SCHEMA, ProjectEntry, ResumeDraft, SkillBucket
+from app.services.cv_quality import APPROVE_AT, _norm, apply_rubric_score, lint_draft
+from app.review_schema import Deduction
+from app.resume_schema import RESUME_SCHEMA, EducationEntry, ProjectEntry, ResumeDraft, SkillBucket
 from app.services.provider_runtime import (
     CodexRunner,
     ProviderQuotaError,
@@ -178,6 +180,7 @@ Optional user instructions:
             payload = self._abacus_post(
                 {
                     "model": self.model_name,
+                    "reasoning_effort": self.reasoning_effort,
                     "stream": False,
                     "messages": [
                         {"role": "system", "content": system_prompt},
@@ -314,6 +317,7 @@ Optional user instructions:
             raise RuntimeError(
                 "No live LLM credentials are configured and ENABLE_DEMO_MODE is false."
             )
+        report = apply_rubric_score(report, draft, lint_draft(draft), profile, request.job_description)
         report = apply_semester_average_score(report, draft, profile)
         report = apply_profile_requirement_score(report, draft, profile)
         return apply_content_density_score(report, draft, profile, compile_feedback)
@@ -408,6 +412,7 @@ Optional user instructions:
         payload = self._abacus_post(
             {
                 "model": self.model_name,
+                "reasoning_effort": self.reasoning_effort,
                 "stream": False,
                 "response_format": {"type": "json_object"},
                 "messages": [
@@ -524,6 +529,7 @@ Optional user instructions:
         payload = self._abacus_post(
             {
                 "model": self.model_name,
+                "reasoning_effort": self.reasoning_effort,
                 "stream": False,
                 "response_format": {"type": "json_object"},
                 "messages": [
@@ -734,16 +740,109 @@ def strip_semester_average_items(items: list[str], profile: ProfileData) -> list
     return [item for item in cleaned if item]
 
 
+def project_header(project: dict) -> tuple[list[str], str]:
+    """Owner-fixed project header (stack and dates); never chosen by the model."""
+    stack = project.get("header_stack", project.get("stack", []))[:2]
+    dates = project.get("header_dates", project.get("dates", ""))
+    return [str(item) for item in stack], str(dates)
+
+
 def project_from_profile_item(project: dict) -> ProjectEntry:
+    stack, dates = project_header(project)
     return ProjectEntry(
         title=str(project.get("title", "")),
-        stack=[str(item) for item in project.get("stack", [])[:2]],
-        dates=str(project.get("dates", "")),
+        stack=stack,
+        dates=dates,
         bullets=[str(item) for item in project.get("facts", [])[:3] if str(item).strip()],
     )
 
 
+CANONICAL_EDUCATION_DUPLICATE_RE = re.compile(
+    r"dean|honou?rs?|\bgpa\b|average|\bavgs?\b|m\.\s?sc|b\.\s?sc|degree", re.IGNORECASE)
+
+
+def canonical_education(profile: ProfileData, draft: ResumeDraft) -> EducationEntry | None:
+    """Owner-curated education block; the model only tailors one coursework bullet."""
+    data = profile.education
+    if not data or not data.get("school"):
+        return None
+    coursework = next(
+        (bullet for bullet in strip_semester_average_items(draft.education.bullets, profile)
+         if "coursework" in bullet.lower() and not CANONICAL_EDUCATION_DUPLICATE_RE.search(bullet)),
+        data.get("default_coursework", ""),
+    )
+    return EducationEntry(school=data["school"], degree=data.get("degree", ""),
+                          dates=data.get("dates", ""), secondary_line=data.get("secondary_line", ""),
+                          fixed_bullets=list(data.get("fixed_bullets", [])),
+                          bullets=[coursework] if coursework else [])
+
+
+LEADING_DEGREE_CLAUSE_RE = re.compile(
+    r"^\s*(?:#strong\[)?\s*(?:an?\s+)?M\.?\s?Sc\.?\s+student\b.*?\]?(?=\s+with\b|[,;.](?:\s|$)|$)",
+    re.IGNORECASE)
+
+
+DEANS_LIST_MENTION_RE = re.compile(
+    r"(?:#strong\[|\*\*)?(?:\([^()\n]{0,20}?Dean[’']s\s+List[^()\n]{0,20}\)"
+    r"|(?:two-time\s+)?(?:[A-Z][A-Za-z-]+\s+)?Dean[’']s\s+List)(?:\]|\*\*)?",
+    re.IGNORECASE)
+
+
+def upgrade_required_phrase(profile_text: str, profile: ProfileData) -> str:
+    """Rewrite an outdated Dean's List mention to the current required phrase."""
+    phrase = profile.personalization.required_profile_phrase.strip()
+    if not phrase or "dean" not in phrase.lower() or profile_has_deans_list(profile_text, profile):
+        return profile_text
+    return DEANS_LIST_MENTION_RE.sub(lambda _: phrase, profile_text, count=1)
+
+
+def apply_profile_opener(profile_text: str, profile: ProfileData) -> str:
+    """Start the profile with the owner's canonical bold identity phrase."""
+    opener = (profile.education or {}).get("profile_opener", "").strip()
+    if not opener or profile_text.startswith(opener):
+        return profile_text
+    rest = LEADING_DEGREE_CLAUSE_RE.sub("", profile_text, count=1).lstrip(" ,;")
+    if rest == profile_text.lstrip(" ,;") and not re.match(r"(?i)with\b", rest):
+        return f"{opener}. {rest}".strip()
+    return f"{opener} {rest}".strip()
+
+
+def pin_required_phrase_after_opener(profile_text: str, profile: ProfileData) -> str:
+    """Place the required phrase directly after the opener: '<opener> <phrase> with ...'."""
+    opener = (profile.education or {}).get("profile_opener", "").strip()
+    phrase = profile.personalization.required_profile_phrase.strip()
+    if not opener or not phrase or not profile_text.startswith(opener) or phrase not in profile_text:
+        return profile_text
+    rest = profile_text[len(opener):].replace(phrase, "", 1)
+    rest = re.sub(r"\bwith\s+(?:and|,)\s+", "with ", rest)
+    rest = re.sub(r"\s+([,.;])", r"\1", re.sub(r"\s{2,}", " ", rest)).strip()
+    return f"{opener} {phrase} {rest}".strip()
+
+
+def normalize_punctuation(value):
+    """Owner rule: commas instead of semicolons, and only the plain hyphen as a dash."""
+    if isinstance(value, str):
+        value = re.sub(r"(?<=\d)\s*\u00d7", "x", value)  # ATS-safe multiplier: 76x
+        return re.sub(r"\s*;\s*", ", ", re.sub(r"[\u2013\u2014\u2212]", "-", value)).strip()
+    if isinstance(value, list):
+        return [normalize_punctuation(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_punctuation(item) for key, item in value.items()}
+    return value
+
+
 def enforce_active_profile_scope(profile: ProfileData, draft: ResumeDraft) -> ResumeDraft:
+    return ResumeDraft.model_validate(normalize_punctuation(
+        _enforce_active_profile_scope(profile, draft).model_dump(exclude_unset=False)))
+
+
+def _enforce_active_profile_scope(profile: ProfileData, draft: ResumeDraft) -> ResumeDraft:
+    from app.resume_schema import BackgroundEntry
+    contact_fields = extract_contact_fields(profile.master_profile)
+    contact = draft.contact.model_copy(update={"phone": contact_fields.get("phone", "")})
+    background = [BackgroundEntry(title=item["title"], dates=item.get("dates", ""),
+                                  description=item["description"])
+                  for item in profile.background]
     active_projects = {
         str(project.get("title", "")): project
         for project in profile.projects
@@ -782,10 +881,13 @@ def enforce_active_profile_scope(profile: ProfileData, draft: ResumeDraft) -> Re
     profile_text = strip_semester_average_text(filter_forbidden_sentences(draft.profile, profile), profile)
     if not profile_text:
         profile_text = strip_semester_average_text(draft.profile, profile)
+    profile_text = upgrade_required_phrase(profile_text, profile)
     if contains_forbidden_draft_term(profile_text, profile) or not profile_has_deans_list(profile_text, profile):
         profile_text = (profile.personalization.default_profile_text or "Engineering candidate with verified project experience across software, systems, and applied technical work.")
+    profile_text = apply_profile_opener(profile_text, profile)
+    profile_text = pin_required_phrase_after_opener(profile_text, profile)
 
-    education = draft.education.model_copy(
+    education = canonical_education(profile, draft) or draft.education.model_copy(
         update={"bullets": strip_semester_average_items(draft.education.bullets, profile)}
     )
 
@@ -793,7 +895,8 @@ def enforce_active_profile_scope(profile: ProfileData, draft: ResumeDraft) -> Re
     for project in projects:
         bullets = strip_semester_average_items(project.bullets, profile)
         if bullets:
-            cleaned_projects.append(project.model_copy(update={"bullets": bullets}))
+            stack, dates = project_header(active_projects[project.title])
+            cleaned_projects.append(project.model_copy(update={"bullets": bullets, "stack": stack, "dates": dates}))
 
     fit_summary = strip_semester_average_text(filter_forbidden_sentences(draft.fit_summary, profile), profile)
     if len(fit_summary.split()) < 4:
@@ -801,6 +904,8 @@ def enforce_active_profile_scope(profile: ProfileData, draft: ResumeDraft) -> Re
 
     return draft.model_copy(
         update={
+            "contact": contact,
+            "background": background,
             "profile": profile_text,
             "education": education,
             "projects": cleaned_projects,
@@ -838,6 +943,19 @@ def append_unique(items: list[str], value: str) -> list[str]:
     return [*items, value]
 
 
+def deduct(report: ResumeScoreReport, deductions: list[Deduction]) -> ResumeScoreReport:
+    """Visible, quoted deductions instead of hidden score caps."""
+    if not deductions:
+        return report
+    quality = max(0, report.quality_score - sum(d.points for d in deductions))
+    return report.model_copy(update={
+        "quality_score": quality,
+        "score_band": score_band(quality, report.match_score),
+        "decision": "approve" if quality >= APPROVE_AT and report.decision == "approve" else "revise",
+        "deductions": [*report.deductions, *deductions],
+    })
+
+
 def apply_profile_requirement_score(
     report: ResumeScoreReport,
     draft: ResumeDraft,
@@ -850,15 +968,13 @@ def apply_profile_requirement_score(
     plain_phrase = re.sub(r"#(?:strong|emph)\[(.*?)\]", r"\1", settings.required_profile_phrase).strip()
     gap = f"The profile does not naturally include {plain_phrase}." if plain_phrase else ""
     recommendation = settings.required_profile_recommendation
-    quality_score = min(report.quality_score, 74)
+    report = deduct(report, [Deduction(rule="required_phrase_missing", quote=draft.profile[:80],
+                                       reason=gap, fix=settings.required_profile_phrase, points=6)])
     revision_brief = report.revision_brief
     if recommendation and recommendation.lower() not in revision_brief.lower():
         revision_brief = f"{recommendation} {revision_brief}".strip()
     return report.model_copy(
         update={
-            "quality_score": quality_score,
-            "score_band": score_band(quality_score, report.match_score),
-            "decision": "revise",
             "gaps": append_unique(report.gaps, gap) if gap else report.gaps,
             "recommendations": append_unique(
                 report.recommendations,
@@ -905,7 +1021,7 @@ def apply_content_density_score(
         min(3, len(project.get("facts", [])))
         for project in selected_sources
     )
-    expected_bullets = min(8, supported_bullet_capacity)
+    expected_bullets = min(6, supported_bullet_capacity)  # less is more: 6 strong bullets are enough
     actual_bullets = sum(len(project.bullets) for project in draft.projects)
     too_few_project_bullets = expected_bullets >= 4 and actual_bullets < expected_bullets
     too_few_skill_categories = len(profile.skills) >= 3 and len(draft.skills) < 3
@@ -932,12 +1048,20 @@ def apply_content_density_score(
     revision_brief = report.revision_brief
     if recommendation.lower() not in revision_brief.lower():
         revision_brief = f"{recommendation} {revision_brief}".strip()
-    quality_score = min(report.quality_score, 76)
+    deductions = []
+    for title in sparse_projects:
+        used = {_norm(b) for p in draft.projects if p.title == title for b in p.bullets}
+        extra = next((f for f in source_projects[title].get("facts", []) if _norm(f) not in used), "")
+        deductions.append(Deduction(rule="sparse_project", quote=title, points=3, fix=extra.rstrip("."),
+                                    reason="Only one bullet although the bank has more verified facts."))
+    if too_few_project_bullets:
+        deductions.append(Deduction(rule="sparse_resume", quote="projects", points=2, reason=issues[-1] if issues else ""))
+    if too_few_skill_categories:
+        deductions.append(Deduction(rule="few_skill_categories", quote="skills", points=2,
+                                    reason="Fewer than three skill categories."))
+    report = deduct(report, deductions)
     return report.model_copy(
         update={
-            "quality_score": quality_score,
-            "score_band": score_band(quality_score, report.match_score),
-            "decision": "revise",
             "gaps": append_unique(report.gaps, gap),
             "recommendations": append_unique(report.recommendations, recommendation),
             "revision_brief": revision_brief,
@@ -959,7 +1083,10 @@ def apply_semester_average_score(
     draft: ResumeDraft,
     profile: ProfileData,
 ) -> ResumeScoreReport:
-    draft_payload = json.dumps(draft.model_dump(), ensure_ascii=False)
+    # Canonical education bullets (e.g. the specialization average) are owner-approved.
+    payload = draft.model_dump()
+    payload["education"].pop("fixed_bullets", None)
+    draft_payload = json.dumps(payload, ensure_ascii=False)
     settings = profile.personalization
     has_duplicate = contains_semester_average_text(draft_payload, profile)
 
@@ -969,11 +1096,13 @@ def apply_semester_average_score(
     recommendations = clean_report_items(report.recommendations, profile)
     strengths = clean_report_items(report.strengths, profile)
 
+    if has_duplicate:
+        report = deduct(report, [Deduction(rule="forbidden_content", quote="semester averages",
+                                           reason=settings.forbidden_content_gap or "Forbidden content repeated.",
+                                           points=4)])
     quality_score = report.quality_score
     decision = report.decision
     if has_duplicate:
-        quality_score = min(quality_score, 78)
-        decision = "revise"
         if settings.forbidden_content_gap:
             gaps = append_unique(gaps, settings.forbidden_content_gap)
         if settings.forbidden_content_recommendation:

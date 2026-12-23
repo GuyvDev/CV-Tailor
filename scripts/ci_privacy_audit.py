@@ -23,6 +23,10 @@ BLOCKED_PATH_PREFIXES = (
     "data/profile/",
     "data/profiles/",
     "data/now/",
+    "data/learning/",
+    ".tmp/",
+    ".runtime-stateless-preview/",
+    "api/tests/private/",
     "data.prod/",
     "outputs.prod/",
 )
@@ -62,9 +66,9 @@ def is_blocked_path(path: str) -> bool:
     if path in SAFE_ENV_FILES:
         return False
     name = PurePosixPath(path).name
-    if name == ".env" or (name.startswith(".env.") and path not in SAFE_ENV_FILES):
+    if name in {".env", "docker-compose.override.yml"} or name.startswith(".env."):
         return True
-    if path.startswith(BLOCKED_PATH_PREFIXES):
+    if path in {"data/active_profile.txt", "data/provider_usage.json"} or path.startswith(BLOCKED_PATH_PREFIXES):
         return True
     return path.startswith(BLOCKED_OUTPUT_PREFIX) and path not in SAFE_OUTPUT_FILES
 

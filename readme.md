@@ -8,10 +8,11 @@ The app runs as a Docker Compose stack:
 
 ## What It Does
 
-- Accepts a pasted job description.
+- Accepts a pasted job description. The stateful API also exposes a public HTTPS vacancy reader for job links.
 - Reads private profile files from `data/profile/` or another `PROFILE_DIR`.
 - Uses a signed-in Codex/ChatGPT account or Abacus RouteLLM, with per-job provider selection and automatic quota fallback.
-- Scores the draft for role fit, ATS clarity, credibility, and one-page discipline.
+- Uses an optional approved resume for each role family as the starting point for tailoring.
+- Scores the draft for fit, ATS readability, credibility, and layout. Applies eligible fixes and records recurring deductions in a local learning ledger.
 - Renders a deterministic Typst resume and compiles it to PDF.
 - Generates and edits one-page, fully justified cover letters from each saved job and tailored CV.
 - Provides Telegram commands for generation, review, editing, cover letters, provider selection, and usage limits.
@@ -23,7 +24,7 @@ The app runs as a Docker Compose stack:
 1. Copy `.env.example` to `.env`.
 2. Keep `LLM_PROVIDER=auto` to prefer a signed-in Codex account and fall back to Abacus, or choose `codex`, `abacus`, or `openai` explicitly.
 3. Sign Codex in inside Docker as described below, optionally set `ABACUS_API_KEY` as the fallback, or keep `ENABLE_DEMO_MODE=true` for a smoke test.
-4. Start the stack:
+4. On an AppArmor host, install the [Codex container profile](#codex-sandbox-on-linux-docker-hosts), then start the stack:
 
 ```bash
 docker compose up --build
@@ -39,7 +40,7 @@ To enable the private Telegram bot, configure its token and allowed user IDs, th
 docker compose --profile telegram up --build -d
 ```
 
-The API is available at `http://localhost:8000`.
+The API is available at `http://localhost:8000`. The regular Compose stack binds its services to loopback by default.
 
 ## Deployment Modes
 
@@ -113,6 +114,23 @@ Provider, model, API keys, and output filename can be edited in the web UI and a
 
 The AI Setup Draft tool can convert rough notes, an existing CV, and preferences into draft profile files. It loads the draft into the editor for review; it does not save until you press Save.
 
+## Codex sandbox on Linux Docker hosts
+
+The stateful API pins Codex CLI 0.167.2 and defaults to `gpt-6-luna` with medium reasoning for both Codex and Abacus.
+Before starting it on an AppArmor host, install the container profile once:
+
+```bash
+sudo ./scripts/install-codex-apparmor.sh
+```
+
+Compose applies `security/codex.apparmor` and `security/codex-seccomp.json` only to the stateful API. They allow Codex to create its inner sandbox while retaining Docker's proc/sys protections and syscall filtering. The seccomp policy derives from [Moby's default](https://github.com/moby/profiles/blob/main/seccomp/default.json), with `clone`, `clone3`, `unshare`, `setns`, `mount`, `umount2`, and `pivot_root` allowed for sandbox setup. Codex still denies tool access to credentials, profile data, output files, and the network. No privileged container or additional capabilities are required. Hosts without AppArmor can set `CODEX_APPARMOR_PROFILE=unconfined`; on Ubuntu with user namespace restrictions, use the installed profile.
+
+Verify the private-file and network restrictions after an upgrade:
+
+```bash
+docker compose exec -T api python - < scripts/check_codex_sandbox.py
+```
+
 ## Provider credentials
 
 Codex uses ChatGPT device authentication and does not require `OPENAI_API_KEY`. Abacus and the
@@ -150,6 +168,21 @@ Provider behavior:
 - Telegram `/provider` selects Auto, Codex, or Abacus for new jobs. `/usage` displays Codex quota
   windows and locally observed Abacus request/token totals. RouteLLM does not document a remaining
   account-balance endpoint, so the bot reports its most recent quota response instead.
+
+## Golden resumes and scoring
+
+Place optional owner-approved resume drafts and matching signals under the active
+profile's `golden/` directory. Each JSON file contains a family name, a signal
+map, and a draft in the resume schema. The API chooses the closest enabled
+family when the posting has enough matching signals. If no family matches, it
+generates a draft from the profile and project facts.
+
+Each job's `score_report.json` stores the quality score, role match score, and
+deductions. The quality pipeline can apply eligible fixes before compiling and
+records recurring deductions in the private `data/learning/` directory. Use
+`python scripts/learning_report.py` to review repeated issues. Golden references,
+regression results, and the learning ledger may contain resume text and belong
+in private storage.
 
 ## Cover letters and template customization
 

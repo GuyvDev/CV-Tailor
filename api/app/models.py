@@ -19,11 +19,18 @@ class GenerateRequest(BaseModel):
     edit_instructions: str | None = None
     approved_draft: ResumeDraft | None = None
     provider: Literal["auto", "codex", "abacus", "openai"] | None = None
+    deterministic_only: bool = False
 
 
 class GenerateResponse(BaseModel):
     job_id: str
     status: Literal["queued", "running", "completed", "failed", "stopped"]
+
+
+class RerenderRequest(BaseModel):
+    source_job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
+    expected_draft_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_pdf_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class JobMetadata(BaseModel):
@@ -123,6 +130,7 @@ class SwitchProfileRequest(BaseModel):
 
 
 class PersonalizationOptions(BaseModel):
+    draft_faithful_rendering: bool = False
     required_profile_phrase: str = ""
     required_profile_recommendation: str = ""
     forbidden_content_regex: str = ""
@@ -147,6 +155,7 @@ class ProfileBundle(BaseModel):
     research_guidelines: str = ""
     personalization: PersonalizationOptions = Field(default_factory=PersonalizationOptions)
     template_exists: bool = False
+    background_json: str = "[]"
 
 
 class SaveProfileBundleRequest(BaseModel):
@@ -161,8 +170,8 @@ class SaveProfileBundleRequest(BaseModel):
 
 class AppSettingsResponse(BaseModel):
     llm_provider: str = "auto"
-    model_name: str = "gpt-5-mini"
-    reasoning_effort: str = "low"
+    model_name: str = "gpt-6-luna"
+    reasoning_effort: str = "medium"
     abacus_base_url: str = "https://routellm.abacus.ai/v1"
     output_basename: str = "tailored-resume"
     append_company_to_output_name: bool = False
@@ -175,8 +184,8 @@ class AppSettingsResponse(BaseModel):
 
 class SaveAppSettingsRequest(BaseModel):
     llm_provider: str = "auto"
-    model_name: str = "gpt-5-mini"
-    reasoning_effort: str = "low"
+    model_name: str = "gpt-6-luna"
+    reasoning_effort: str = "medium"
     abacus_base_url: str = "https://routellm.abacus.ai/v1"
     output_basename: str = "tailored-resume"
     append_company_to_output_name: bool = False
